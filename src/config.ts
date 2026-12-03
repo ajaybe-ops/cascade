@@ -38,6 +38,19 @@ const ConfigSchema = z.object({
   REQUEST_TIMEOUT_MS: z.coerce.number().int().min(500).max(120_000).default(15_000),
   ENGINE_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
 
+  // Local Laya adapter (fine-tuned checkpoint + laya-serve)
+  LAYA_ADAPTER_PATH: z.string().min(1).default("./finetune-output/cascade-laya"),
+  LAYA_BASE_URL: z.url().default("http://127.0.0.1:8000"),
+  LAYA_PROTOCOL: z.enum(["auto", "openai", "native"]).default("auto"),
+  LAYA_API_KEY: optionalSecret,
+  LAYA_TIMEOUT_MS: z.coerce.number().int().min(500).max(600_000).default(60_000),
+  LAYA_FALLBACK_TO_MOCK: booleanFromEnv.default(true),
+  LAYA_ADAPTER_REQUIRED: booleanFromEnv.default(false),
+
+  // Fine-tuning pipeline
+  FINETUNE_DATA_DIR: z.string().min(1).default("./finetune-data"),
+  FINETUNE_OUTPUT_DIR: z.string().min(1).default("./finetune-output"),
+
   // World model
   DATABASE_PATH: z.string().min(1).default("./data/cascade.db"),
 

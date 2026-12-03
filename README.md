@@ -55,6 +55,7 @@ product.
 | **Policy Layer** | Confidence floors, safety gates, cooldowns, human-review deduplication, severity reconciliation, and hysteresis. | ✅ Verified |
 | **Orchestrator** | State → Decision → Policy → Action → State loop with logging, failure handling, `--once`, `--reset`, and correct exit codes. | ✅ Verified |
 | **Demo Tooling** | `start:demo`, `demo:once`, cross-platform scripts, compiled production entry points, and documentation. | ✅ Verified |
+| **Fine-Tuning** | Grouped JSONL export from history + synthetic teacher labels, LoRA trainer with temperature scaling, merged Laya checkpoint, and mock-vs-adapter evaluation. | ✅ TypeScript pipeline verified; Python training needs Laya's ML stack |
 | **Docker / Compose** | Multi-stage image, two services, health check, and persistent SQLite volume. | 🟡 Docker pending |
 
 ---
@@ -154,9 +155,17 @@ cascade/
 │   │   ├── cascade.ts            # L1 / L2 / L3 typed cascade
 │   │   ├── client.ts             # retrying typed HTTP client
 │   │   ├── contracts.ts          # TypeSafe/Jev Zod schemas + normalization
+│   │   ├── laya-client.ts        # OpenAI/native Laya adapter + mock fallback
+│   │   ├── mock-client.ts        # in-process mock DecisionClient
 │   │   ├── mock-model.ts         # deterministic mock Laya heuristics
-│   │   ├── server.ts             # Express mock engine
+│   │   ├── server.ts             # Express mock engine + adapter proxy
 │   │   └── uncertainty.ts        # entropy meters
+│   ├── finetune/
+│   │   ├── export.ts             # history + synthetic JSONL export
+│   │   ├── evaluate.ts           # mock vs adapter comparison
+│   │   ├── io.ts                 # JSONL I/O + grouped split
+│   │   ├── metrics.ts            # accuracy / MAE / ECE / action consistency
+│   │   └── schema.ts             # Laya training-record contract
 │   ├── ui/
 │   │   └── trajectory.ts         # ASCII trajectory renderer
 │   ├── world-model/
@@ -173,6 +182,7 @@ cascade/
 │   ├── client.test.ts
 │   ├── config.test.ts
 │   ├── contracts.test.ts
+│   ├── finetune.test.ts
 │   ├── helpers.ts
 │   ├── mock-engine.test.ts
 │   ├── orchestrator.test.ts
@@ -180,6 +190,10 @@ cascade/
 │   └── world-model.test.ts
 ├── scripts/
 │   └── demo-once.mjs             # cross-platform one-tick demo
+├── finetune/
+│   ├── train_lora.py             # PEFT LoRA trainer + merge + calibration
+│   ├── requirements.txt
+│   └── README.md
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .env.example
@@ -210,6 +224,10 @@ cascade/
   trajectories, handles failures, and exposes `--once` and `--reset`.
 - **`src/ui/`** renders coarse answers, fine answers, uncertainty reduction,
   policy outcome, and the resulting world-state effect.
+- **`src/finetune/`** exports labelled JSONL from decision history (with
+  synthetic teacher data), splits by state, and evaluates a served adapter
+  against the mock baseline. `finetune/train_lora.py` trains and merges the LoRA
+  checkpoint; `finetune/README.md` covers hardware, serving, and troubleshooting.
 
 ---
 
@@ -312,19 +330,24 @@ decision trajectory. `PolicyOutcome` exposes `mode`, `action`, `proposedAction`,
 
 ## Testing & Verification
 
-The suite contains **55 tests across 8 files**, including a real HTTP round trip
+The suite contains **63 tests across 9 files**: the original 55 plus 8 focused
+fine-tuning tests. The original suite still includes a real HTTP round trip
 through the mock engine and a SQLite-backed `executeTick()` integration test.
 
 | Check | Result |
 | --- | --- |
 | `npm run typecheck` | ✅ Passed |
-| `npm test` | ✅ Passed — 8 files, 55 tests |
+| `npm test` | ✅ Passed — 9 files, 63 tests |
 | `npm run build` | ✅ Passed |
 | `npm run demo:once` | ✅ Passed, exits `0` |
 | `npm run start:demo` | ✅ Passed, 18-tick run, exits `0` |
 | Unreachable-engine `--once` | ✅ Correctly exits `1` |
 | Compiled `dist/` smoke test | ✅ Passed on an alternate port |
 | Production dependency install | ✅ `npm ci --omit=dev` and `better-sqlite3` verified |
+| `npm run finetune:export` | ✅ 1,854 records, grouped 80/20 split |
+| `npm run finetune:evaluate:mock` | ✅ Markdown table emitted |
+| Python trainer `--dry-run` | ✅ 1,482 train / 372 val records validated |
+| Python LoRA training | 🟡 Not run here: local Python 3.14 lacks Laya's ML stack |
 
 ### Run the checks
 
@@ -379,7 +402,11 @@ module can compile if no prebuilt binary is available.
 
 The mock exists so the demo is deterministic, fast, and offline. Real Laya's
 official server already speaks the same `POST /v1/systemone` contract, so the
-application code does not change.
+application code does not change. There are two ways to use it:
+
+- point the orchestrator's `DECISION_ENGINE_URL` directly at `laya-serve`, or
+- fine-tune an adapter, set `LAYA_ADAPTER_PATH`, and let the engine proxy to it
+  (see [Fine-Tuning Your Own Adapter](#fine-tuning-your-own-adapter)).
 
 ### 1. Install and run `laya-serve`
 
@@ -422,6 +449,96 @@ authoritative.
 
 ---
 
+## Fine-Tuning Your Own Adapter
+
+The stock checkpoint is a general decision model; it has not seen your incident
+vocabulary, your action space, or your policy's notion of a good action. Cascade
+ships a complete pipeline that turns recorded decision runs into Laya training
+data, trains a LoRA adapter, merges it into a standard checkpoint, and measures
+whether it actually drives the policy better than the mock.
+
+The full guide, including hardware notes for 6 GB GPUs and Apple Silicon, is in
+[`finetune/README.md`](finetune/README.md). The five steps are:
+
+### 1. Export typed training data
+
+```bash
+npm run finetune:export
+```
+
+This writes `finetune-data/cascade-train.jsonl` and `cascade-val.jsonl` (an 80/20
+split grouped by state) plus `manifest.json`. One line is one decision level with
+`state`, typed `questions`, and Laya-native `expected` / `gold` labels. When
+history is thin, the exporter adds at least 500 synthetic states labelled by the
+mock engine's deterministic rules.
+
+### 2. Train a LoRA adapter
+
+```bash
+pip install -r finetune/requirements.txt
+python finetune/train_lora.py --dry-run
+python finetune/train_lora.py
+```
+
+The trainer adapts `Wqkv`, `Wo`, and `Wi` with rank `16`, alpha `32`, and
+dropout `0.05`; uses AdamW at `1e-4` with weight decay `0.01`, micro-batch `8`,
+gradient accumulation `8`, and up to 4 epochs with validation-accuracy early
+stopping; fits temperature scaling on a held-out calibration slice; calls
+`merge_and_unload()`; and writes `./finetune-output/cascade-laya/` in Laya's
+standard checkpoint layout.
+
+### 3. Serve the merged checkpoint
+
+```bash
+LAYA_EXTRA_MODELS='{"cascade":"./finetune-output/cascade-laya"}' \
+LAYA_MODELS=cascade LAYA_DEFAULT_MODEL=cascade LAYA_PORT=8000 laya-serve
+```
+
+`laya-serve` exposes `/v1/systemone` and `/health`. Cascade's client also supports
+an OpenAI-compatible `/v1/chat/completions` wrapper when one is available.
+
+### 4. Point Cascade at the adapter
+
+```dotenv
+LAYA_ADAPTER_PATH=./finetune-output/cascade-laya
+LAYA_BASE_URL=http://127.0.0.1:8000
+LAYA_PROTOCOL=auto
+LAYA_FALLBACK_TO_MOCK=true
+```
+
+Restart the engine. If the adapter directory exists, `/v1/systemone` is proxied
+to Laya and `/healthz` reports `"provider": "laya"`. If it does not, the mock is
+used unchanged. If Laya is unreachable and `LAYA_FALLBACK_TO_MOCK=true`, the
+engine logs the failure and answers with the mock. Set
+`LAYA_ADAPTER_REQUIRED=true` to make a missing adapter a startup error.
+
+### 5. Evaluate mock vs adapter
+
+```bash
+npm run finetune:evaluate          # with laya-serve running
+npm run finetune:evaluate:mock     # baseline table without an adapter
+```
+
+The evaluator replays the validation split through both engines and reports
+choice accuracy, score MAE, noul ECE, and policy-action consistency, then writes
+`finetune-output/evaluation.md`. Policy-action consistency is the decisive
+metric: a model can improve per-question accuracy and still cause Cascade to
+execute a different action.
+
+#### Benchmark table
+
+Upstream Laya's published typed-decision benchmark is context, not a Cascade
+result. Replace the placeholders with your own evaluation output.
+
+| Benchmark | Base Laya | Fine-tuned adapter | Jev (published) |
+| --- | ---: | ---: | ---: |
+| Upstream typed decisions (2,000 decisions) | 0.362 | 0.766 | 0.727 |
+| Cascade validation choice accuracy | _measure_ | _measure_ | n/a |
+| Cascade policy-action accuracy | _measure_ | _measure_ | n/a |
+| Cascade noul ECE (lower is better) | _measure_ | _measure_ | n/a |
+
+---
+
 ## Environment Variables
 
 Copy `.env.example` to `.env` and adjust as needed. Blank optional secrets are
@@ -438,6 +555,15 @@ treated as unset.
 | `DECISION_MODEL` | `convaiinnovations/laya` | Model ID sent with each decision request. |
 | `REQUEST_TIMEOUT_MS` | `15000` | Per-request timeout in milliseconds. |
 | `ENGINE_MAX_RETRIES` | `2` | Retries for connection failures and retryable HTTP statuses. |
+| `LAYA_ADAPTER_PATH` | `./finetune-output/cascade-laya` | Adapter directory. When it exists, the engine proxies to `laya-serve`; otherwise it uses the mock. |
+| `LAYA_BASE_URL` | `http://127.0.0.1:8000` | Base URL of the local `laya-serve` deployment. |
+| `LAYA_PROTOCOL` | `auto` | `auto`, `openai` (`/v1/chat/completions`), or `native` (`/v1/systemone`). |
+| `LAYA_API_KEY` | unset | Optional bearer token sent to `laya-serve`. |
+| `LAYA_TIMEOUT_MS` | `60000` | Per-request adapter timeout. Local inference can be slow on CPU/MPS. |
+| `LAYA_FALLBACK_TO_MOCK` | `true` | Answer with the mock if the adapter is unreachable. |
+| `LAYA_ADAPTER_REQUIRED` | `false` | Refuse startup when `LAYA_ADAPTER_PATH` is missing. |
+| `FINETUNE_DATA_DIR` | `./finetune-data` | Default export/evaluation data directory. |
+| `FINETUNE_OUTPUT_DIR` | `./finetune-output` | Default merged checkpoint and evaluation output directory. |
 | `DATABASE_PATH` | `./data/cascade.db` | SQLite path. Use `:memory:` for an ephemeral world. |
 | `TICK_INTERVAL_MS` | `3000` | Delay between orchestrator ticks. Minimum `250`. |
 | `DEMO_TICKS` | `18` | Number of ticks before exit. `0` means run until interrupted. |
@@ -456,6 +582,7 @@ treated as unset.
 ## Roadmap
 
 - [ ] Integrate real Laya weights and validate calibration on incident data.
+- [x] Add a fine-tuning pipeline with LoRA training, temperature scaling, and adapter evaluation.
 - [ ] Add Docker build and Compose smoke tests to CI.
 - [ ] Add configurable additional cascade levels or domain-specific question packs.
 - [ ] Build a web UI for browsing persisted decision trajectories.

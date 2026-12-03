@@ -20,7 +20,11 @@
     "start:engine:prod": "node dist/decision-engine/server.js",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "finetune:export": "tsx src/finetune/export.ts",
+    "finetune:train": "python finetune/train_lora.py",
+    "finetune:evaluate": "tsx src/finetune/evaluate.ts",
+    "finetune:evaluate:mock": "tsx src/finetune/evaluate.ts --mock-only"
   },
   "keywords": [
     "world-model",

@@ -1,4 +1,5 @@
 import "dotenv/config";
+import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
@@ -11,6 +12,9 @@ import {
   DecisionRequestSchema,
   estimateTokens,
 } from "./contracts.js";
+import type { DecisionClient } from "./cascade.js";
+import { FallbackDecisionClient, LayaClient } from "./laya-client.js";
+import { MockDecisionClient } from "./mock-client.js";
 import { MockDecisionModel } from "./mock-model.js";
 
 /**
@@ -39,6 +43,14 @@ export interface DecisionEngineAppOptions {
   mock?: MockDecisionModel;
   logger?: Logger;
   now?: () => Date;
+  /**
+   * When set, /v1/systemone proxies to this client instead of the mock. The
+   * server startup wires a LayaClient here only when the adapter directory
+   * exists, so the default deployment is byte-for-byte the mock engine.
+   */
+  decisionClient?: DecisionClient;
+  /** Adapter directory, reported by /healthz for operability. */
+  adapterPath?: string;
 }
 
 function errorEnvelope(code: number, message: string, details?: unknown): unknown {
@@ -53,6 +65,7 @@ export function createDecisionEngineApp(options: DecisionEngineAppOptions = {}):
   const app = express();
   const mock = options.mock ?? new MockDecisionModel({ now: options.now });
   const advertisedModel = options.model ?? "convaiinnovations/laya";
+  const provider = options.decisionClient ? "laya" : "mock-laya";
   const startedAt = Date.now();
 
   app.disable("x-powered-by");
@@ -61,9 +74,10 @@ export function createDecisionEngineApp(options: DecisionEngineAppOptions = {}):
   app.get("/healthz", (_request, response) => {
     response.json({
       status: "ok",
-      provider: "mock-laya",
+      provider,
       model: advertisedModel,
       uptimeMs: Date.now() - startedAt,
+      ...(options.adapterPath ? { adapter: options.adapterPath } : {}),
     });
   });
 
@@ -85,7 +99,7 @@ export function createDecisionEngineApp(options: DecisionEngineAppOptions = {}):
     next();
   });
 
-  app.post("/v1/systemone", (request: Request, response: Response) => {
+  app.post("/v1/systemone", async (request: Request, response: Response, next: NextFunction) => {
     const started = performance.now();
 
     const parsed = DecisionRequestSchema.safeParse(request.body);
@@ -106,31 +120,67 @@ export function createDecisionEngineApp(options: DecisionEngineAppOptions = {}):
       return;
     }
 
-    const answers = mock.answer(state.data, parsed.data.questions);
-    const elapsedMs = Math.max(1, Math.round(performance.now() - started));
-    const questionCount = Object.keys(parsed.data.questions).length;
+    try {
+      if (options.decisionClient) {
+        const result = await options.decisionClient.decide(
+          state.data,
+          parsed.data.questions,
+        );
 
-    response
-      .setHeader("x-cascade-engine", "mock-laya")
-      .json({
-        code: 0,
-        message: "ok",
-        data: {
-          result: {
-            model: parsed.data.model,
-            answers,
-            usage: {
-              input_tokens: estimateTokens({
-                state: state.data,
-                questions: parsed.data.questions,
-              }),
-              output_tokens: questionCount * 8,
+        response
+          .setHeader("x-cascade-engine", provider)
+          .json({
+            code: 0,
+            message: "ok",
+            data: {
+              result: {
+                model: result.model,
+                answers: result.answers,
+                usage: {
+                  input_tokens: result.usage.inputTokens,
+                  output_tokens: result.usage.outputTokens,
+                  ...(result.usage.costUsd !== undefined
+                    ? { costUsd: result.usage.costUsd }
+                    : {}),
+                },
+                elapsedMs: Math.max(1, Math.round(result.elapsedMs)),
+              },
+              ...(result.creditsUsed !== undefined
+                ? { creditsUsed: result.creditsUsed }
+                : {}),
             },
-            elapsedMs,
+          });
+        return;
+      }
+
+      const answers = mock.answer(state.data, parsed.data.questions);
+      const elapsedMs = Math.max(1, Math.round(performance.now() - started));
+      const questionCount = Object.keys(parsed.data.questions).length;
+
+      response
+        .setHeader("x-cascade-engine", provider)
+        .json({
+          code: 0,
+          message: "ok",
+          data: {
+            result: {
+              model: parsed.data.model,
+              answers,
+              usage: {
+                input_tokens: estimateTokens({
+                  state: state.data,
+                  questions: parsed.data.questions,
+                }),
+                output_tokens: questionCount * 8,
+              },
+              elapsedMs,
+            },
+            creditsUsed: 1,
           },
-          creditsUsed: 1,
-        },
-      });
+        });
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.use((_request, response) => {
@@ -162,18 +212,70 @@ export function createDecisionEngineApp(options: DecisionEngineAppOptions = {}):
 async function main(): Promise<void> {
   const config = loadConfig();
   const logger = createLogger(config.LOG_LEVEL, config.LOG_PRETTY);
+  const mock = new MockDecisionModel();
+
+  const adapterPath = path.resolve(config.LAYA_ADAPTER_PATH);
+  const adapterExists = fs.existsSync(adapterPath);
+
+  if (config.LAYA_ADAPTER_REQUIRED && !adapterExists) {
+    throw new Error(
+      `LAYA_ADAPTER_REQUIRED is set but the adapter directory does not exist: ${adapterPath}`,
+    );
+  }
+
+  let decisionClient: DecisionClient | undefined;
+  if (adapterExists) {
+    const laya = new LayaClient({
+      baseUrl: config.LAYA_BASE_URL,
+      model: config.DECISION_MODEL,
+      protocol: config.LAYA_PROTOCOL,
+      ...(config.LAYA_API_KEY ? { apiKey: config.LAYA_API_KEY } : {}),
+      timeoutMs: config.LAYA_TIMEOUT_MS,
+    });
+
+    decisionClient = config.LAYA_FALLBACK_TO_MOCK
+      ? new FallbackDecisionClient(
+          laya,
+          new MockDecisionClient(mock, config.DECISION_MODEL),
+          (error) =>
+            logger.warn(
+              { err: error },
+              "Laya adapter unavailable; answered with the mock engine",
+            ),
+        )
+      : laya;
+
+    logger.info(
+      {
+        adapterPath,
+        baseUrl: config.LAYA_BASE_URL,
+        protocol: config.LAYA_PROTOCOL,
+        fallbackToMock: config.LAYA_FALLBACK_TO_MOCK,
+      },
+      "Laya adapter detected; proxying decisions",
+    );
+  }
+
   const app = createDecisionEngineApp({
     model: config.DECISION_MODEL,
     ...(config.DECISION_ENGINE_API_KEY
       ? { apiKey: config.DECISION_ENGINE_API_KEY }
       : {}),
+    mock,
     logger,
+    ...(decisionClient
+      ? { decisionClient, adapterPath }
+      : {}),
   });
 
   const server = app.listen(config.ENGINE_PORT, config.ENGINE_HOST, () => {
     logger.info(
-      { url: `http://${config.ENGINE_HOST}:${config.ENGINE_PORT}`, model: config.DECISION_MODEL },
-      "Decision engine listening (mock Laya)",
+      {
+        url: `http://${config.ENGINE_HOST}:${config.ENGINE_PORT}`,
+        model: config.DECISION_MODEL,
+        provider: decisionClient ? "laya" : "mock-laya",
+      },
+      `Decision engine listening (${decisionClient ? "Laya adapter" : "mock Laya"})`,
     );
   });
 

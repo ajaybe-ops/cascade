@@ -1,0 +1,11 @@
+# Laya training stack for finetune/train_lora.py.
+#
+# Laya supports Python 3.10-3.12; install a matching interpreter first.
+# If PyTorch needs a platform-specific wheel (CUDA/XPU/CPU), install it from
+# https://pytorch.org/get-started/locally/ before this file.
+torch>=2.3
+transformers>=4.48
+peft>=0.13
+safetensors>=0.4
+numpy>=1.26,<3
+laya>=0.1

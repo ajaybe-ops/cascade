@@ -1,0 +1,59 @@
+{
+  "name": "cascade-world-model",
+  "version": "0.1.0",
+  "description": "Cascade: a world-model-aware, coarse-to-fine typed decision layer built on the TypeSafe decision contract",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "dev:engine": "tsx watch src/decision-engine/server.ts",
+    "dev:orchestrator": "tsx watch src/orchestrator.ts",
+    "start:engine": "tsx src/decision-engine/server.ts",
+    "start:orchestrator": "tsx src/orchestrator.ts",
+    "start:demo": "concurrently --kill-others --success command-orchestrator --names engine,orchestrator --prefix-colors cyan,magenta \"npm:start:engine\" \"wait-on -t 30000 http://127.0.0.1:8080/healthz && npm run start:orchestrator -- --reset\"",
+    "demo:once": "node scripts/demo-once.mjs",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/orchestrator.js",
+    "start:engine:prod": "node dist/decision-engine/server.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "world-model",
+    "typed-decisions",
+    "typesafe",
+    "ncm",
+    "coarse-to-fine",
+    "decision-layer",
+    "incident-response"
+  ],
+  "author": "",
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "pino": "^10.4.0",
+    "pino-pretty": "^13.2.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.11",
+    "@types/supertest": "^7.2.1",
+    "concurrently": "^10.1.0",
+    "supertest": "^7.3.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wait-on": "^9.5.1"
+  },
+  "allowScripts": {
+    "better-sqlite3@13.2.0": true,
+    "esbuild@0.28.2": true
+  }
+}

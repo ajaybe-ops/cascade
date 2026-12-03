@@ -1,0 +1,67 @@
+name: cascade
+
+services:
+  engine:
+    build:
+      context: .
+      target: runtime
+    image: cascade-world-model:local
+    command: ["node", "dist/decision-engine/server.js"]
+    environment:
+      NODE_ENV: production
+      ENGINE_HOST: 0.0.0.0
+      ENGINE_PORT: "8080"
+      DECISION_MODEL: ${DECISION_MODEL:-convaiinnovations/laya}
+      DECISION_ENGINE_API_KEY: ${DECISION_ENGINE_API_KEY:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_PRETTY: "false"
+    ports:
+      - "127.0.0.1:${ENGINE_HOST_PORT:-8080}:8080"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8080/healthz').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  orchestrator:
+    image: cascade-world-model:local
+    build:
+      context: .
+      target: runtime
+    command: ["node", "dist/orchestrator.js"]
+    environment:
+      NODE_ENV: production
+      DECISION_ENGINE_URL: http://engine:8080
+      DECISION_MODEL: ${DECISION_MODEL:-convaiinnovations/laya}
+      DECISION_ENGINE_API_KEY: ${DECISION_ENGINE_API_KEY:-}
+      REQUEST_TIMEOUT_MS: ${REQUEST_TIMEOUT_MS:-15000}
+      ENGINE_MAX_RETRIES: ${ENGINE_MAX_RETRIES:-2}
+      DATABASE_PATH: /app/data/cascade.db
+      TICK_INTERVAL_MS: ${TICK_INTERVAL_MS:-3000}
+      DEMO_TICKS: ${DEMO_TICKS:-18}
+      SEED: ${SEED:-42}
+      HUMAN_REVIEW_THRESHOLD: ${HUMAN_REVIEW_THRESHOLD:-0.8}
+      MIN_ACTION_CONFIDENCE: ${MIN_ACTION_CONFIDENCE:-0.4}
+      MIN_SAFETY_PROBABILITY: ${MIN_SAFETY_PROBABILITY:-0.6}
+      CRITICAL_SEVERITY_SCORE: ${CRITICAL_SEVERITY_SCORE:-0.7}
+      ACTION_COOLDOWN_TICKS: ${ACTION_COOLDOWN_TICKS:-2}
+      HIGH_RISK_COOLDOWN_TICKS: ${HIGH_RISK_COOLDOWN_TICKS:-4}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_PRETTY: "false"
+    volumes:
+      - cascade-data:/app/data
+    depends_on:
+      engine:
+        condition: service_healthy
+    restart: on-failure
+
+volumes:
+  cascade-data:

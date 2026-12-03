@@ -1,0 +1,9 @@
+node_modules/
+dist/
+data/
+.test-dist/
+.env
+.venv/
+__pycache__/
+*.log
+.DS_Store
